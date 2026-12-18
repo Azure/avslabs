@@ -1,0 +1,7 @@
+# The bootstrap scripts verify the SHA-256 of the files they download from this repository (see scripts/Update-ScriptHashes.ps1).
+# Git must not change the line endings of those files when they are checked out or committed, otherwise the SHA-256 of a working copy
+# is different from the SHA-256 of the file that is downloaded.
+scripts/bootstrap.ps1 -text
+scripts/bootstrap-nestedlabs.ps1 -text
+scripts/labdeploy.ps1 -text
+scripts/router-userdata.yaml -text

@@ -22,13 +22,19 @@ param (
 )
 
 # constant variables
-$Logfile = "C:\temp\bootstrap-nestedlabs.log"
 $TempPath = "C:\temp"
-$ConfigurationFile = "C:\temp\nestedlabs.yml"
-$ExtractionPath = "C:\temp\avs-embedded-labs-auto"
+$Logfile = Join-Path $TempPath "bootstrap-nestedlabs.log"
+$ConfigurationFile = Join-Path $TempPath "nestedlabs.yml"
+$ExtractionPath = Join-Path $TempPath "avs-embedded-labs-auto"
 $NestedLabScriptURL = "https://raw.githubusercontent.com/Azure/avslabs/main/scripts/labdeploy.ps1"
 $UbuntuOvaURL = "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.ova"
+$UbuntuOvaChecksumURL = "https://cloud-images.ubuntu.com/jammy/current/SHA256SUMS"
 $RouterUserDataURL = "https://raw.githubusercontent.com/Azure/avslabs/main/scripts/router-userdata.yaml"
+
+# SHA-256 of the files downloaded from this repository (labdeploy.ps1 runs with the privileges of this task, so it is
+# only used when it matches). scripts/Update-ScriptHashes.ps1 rewrites these two lines whenever a file changes.
+$NestedLabScriptSha256 = "A68C7CBEA3F3406CE3082C630E21B6226DAC2F269357C8B9EE59F465F03A88B2"
+$RouterUserDataSha256 = "6F1C9DA2627670F3D0A9EDE49B39954770E82C9C834497D533374CD846644B03"
 
 # initializing
 
@@ -48,6 +54,111 @@ function Write-Log {
     $timeStamp = (Get-Date).toString("yyyy/MM/dd HH:mm:ss")
     $logMessage = "[$timeStamp] $message"
     Add-content $LogFile -value $LogMessage
+}
+
+function Protect-Path {
+    # Restricts a file or folder to SYSTEM and the local Administrators group and stops it from inheriting the
+    # permissions of its parent folder (C:\temp is not guaranteed to be locked down).
+    param(
+        [Parameter(Mandatory = $true)]
+        [String] $Path
+    )
+
+    $inheritance = "None"
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $inheritance = "ContainerInherit, ObjectInherit"
+    }
+
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($acl.Access)) {
+        [void] $acl.RemoveAccessRule($rule)
+    }
+    foreach ($sid in @("S-1-5-18", "S-1-5-32-544")) {
+        $identity = [System.Security.Principal.SecurityIdentifier]::new($sid)
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($identity, "FullControl", $inheritance, "None", "Allow"))
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+}
+
+function Save-VerifiedDownload {
+    # Downloads a file over HTTPS next to its final location and only moves it into place when its SHA-256 matches the
+    # expected value. A file that is already in place is kept only when it matches as well.
+    param(
+        [Parameter(Mandatory = $true)]
+        [String] $Uri,
+
+        [Parameter(Mandatory = $true)]
+        [String] $Destination,
+
+        [Parameter(Mandatory = $true)]
+        [String] $ExpectedSha256
+    )
+
+    if ($Uri -notmatch '^https://') {
+        throw "Refusing to download '$Uri': only HTTPS sources are allowed."
+    }
+
+    if (Test-Path -LiteralPath $Destination -PathType Leaf) {
+        if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -eq $ExpectedSha256) {
+            Write-Log "|--Save-VerifiedDownload - '$Destination' is already in place and matches the expected SHA-256"
+            return
+        }
+        Write-Log "|--Save-VerifiedDownload - '$Destination' does not match the expected SHA-256 and will be downloaded again"
+        Remove-Item -LiteralPath $Destination -Force
+    }
+
+    $partial = "$Destination.partial"
+    if (Test-Path -LiteralPath $partial) {
+        Remove-Item -LiteralPath $partial -Force
+    }
+
+    Start-BitsTransfer -Source $Uri -Destination $partial -Priority High -ErrorAction Stop
+
+    $actual = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash
+    if ($actual -ne $ExpectedSha256) {
+        Remove-Item -LiteralPath $partial -Force
+        throw "SHA-256 mismatch for '$Uri': expected $ExpectedSha256 but received $actual. The download was discarded."
+    }
+
+    Move-Item -LiteralPath $partial -Destination $Destination -Force
+    Write-Log "|--Save-VerifiedDownload - '$Uri' downloaded and verified"
+}
+
+function Get-UbuntuOvaSha256 {
+    # Canonical publishes the SHA-256 of every cloud image in SHA256SUMS. It is read over HTTPS from the same site, so it
+    # detects corrupted or substituted downloads but it does not replace checking Canonical's GPG signature of that file.
+    param(
+        [Parameter(Mandatory = $true)]
+        [String] $FileName
+    )
+
+    $content = (Invoke-WebRequest -Uri $UbuntuOvaChecksumURL -UseBasicParsing -ErrorAction Stop).Content
+    if ($content -is [byte[]]) {
+        $content = [System.Text.Encoding]::UTF8.GetString($content)
+    }
+
+    foreach ($line in ($content -split "\r?\n")) {
+        if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$' -and $Matches[2] -eq $FileName) {
+            return $Matches[1].ToUpperInvariant()
+        }
+    }
+
+    throw "No SHA-256 for '$FileName' was found in $UbuntuOvaChecksumURL."
+}
+
+function Get-SevenZipPath {
+    # 7-Zip is installed by bootstrap.ps1. Always use the copy in Program Files instead of whatever comes first in PATH.
+    foreach ($programFiles in @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($programFiles) {
+            $candidate = Join-Path $programFiles "7-Zip\7z.exe"
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                return $candidate
+            }
+        }
+    }
+
+    throw "7-Zip was not found in the Program Files folders. Install it (choco install 7zip -y) and run this script again."
 }
 
 function Set-PowerCLI {
@@ -173,11 +284,11 @@ function Test-AVSReadiness {
 function Set-NestedLabRequirement {
     #This script is to needed to run from PowerShell core before running nested lab deployment script
 
-    # Change PowerShell ExecutionPolicy
-    Set-ExecutionPolicy Unrestricted
+    # Change PowerShell ExecutionPolicy (for this process only, so the machine-wide policy is not weakened)
+    Set-ExecutionPolicy -ExecutionPolicy Unrestricted -Scope Process -Force
     
     # Install VCF PowerCLI
-    $result = (Get-Module -ListAvailable -Name VCF.PowerCLI) ? $true : (Install-Module VCF.PowerCLI -Scope AllUsers -Force -SkipPublisherCheck -AllowClobber -ErrorAction Ignore)
+    $result = (Get-Module -ListAvailable -Name VCF.PowerCLI) ? $true : (Install-Module VCF.PowerCLI -Repository PSGallery -Scope AllUsers -Force -AllowClobber -ErrorAction Ignore)
     
     # Configure PowerCLI
     Set-PowerCLI
@@ -187,7 +298,7 @@ function Set-NestedLabRequirement {
     # Start-Sleep -Seconds 30
 
     # Install YAML PowerShell Module
-    $result = (Get-Module -ListAvailable -Name powershell-yaml) ? $true : (Install-Module powershell-yaml -Scope AllUsers -Force -SkipPublisherCheck -AllowClobber -ErrorAction Ignore)
+    $result = (Get-Module -ListAvailable -Name powershell-yaml) ? $true : (Install-Module powershell-yaml -Repository PSGallery -Scope AllUsers -Force -AllowClobber -ErrorAction Ignore)
 
     # Extra Verification 
     $result = (Get-Module -ListAvailable -Name VCF.PowerCLI) ? $true : $false
@@ -198,20 +309,22 @@ function Set-NestedLabRequirement {
 function Set-NestedLabPackage {
 
     #Setting up Paths
-    $ZipPath = $TempPath + "\avs-embedded-labs-auto.zip"
+    $ZipPath = Join-Path $TempPath "avs-embedded-labs-auto.zip"
     
-    if (Test-Path $ExtractionPath -PathType Container) {
+    if (Test-Path -LiteralPath $ExtractionPath -PathType Container) {
         Write-Log "|--Set-NestedLabPackage - Directory already exists"
     } else {
-        if (Test-Path $ZipPath -PathType Leaf) {
+        if (Test-Path -LiteralPath $ZipPath -PathType Leaf) {
         
-            Set-Location $TempPath
-
             #Checking if there is enough diskspace before extracting the file
             if (Test-AvailableDiskSpace) {
-                #Extracting Lab Package (zip) using 7zip
+                #Extracting Lab Package (zip) using 7zip from its installation folder (never from PATH or the current directory)
                 Write-Log "|--Set-NestedLabPackage - Extracting '$ZipPath'"
-                7z x $ZipPath -o*
+                $null = & (Get-SevenZipPath) x $ZipPath "-o$ExtractionPath"
+                if ($LASTEXITCODE -gt 1) {
+                    Write-Log "|--Set-NestedLabPackage - 7-Zip failed to extract '$ZipPath' (exit code $LASTEXITCODE)"
+                    return $false
+                }
             } else {
                 Write-Log "|--Set-NestedLabPackage - Unable to extract; no enough disk space"
             }
@@ -221,29 +334,27 @@ function Set-NestedLabPackage {
         }
     }
 
-    #Downloading latest version of labdeploy.ps1
-    $NestedLabScriptPath = $ExtractionPath + "\" + $NestedLabScriptURL.Split('/')[-1]
-    if (Test-Path $NestedLabScriptPath -PathType Leaf) {
-        Remove-Item -Path $NestedLabScriptPath -Force -Confirm:$false -ErrorAction Continue
+    if (-not (Test-Path -LiteralPath $ExtractionPath -PathType Container)) {
+        return $false
     }
-    Start-BitsTransfer -Source $NestedLabScriptURL -Destination $ExtractionPath -Priority High
+
+    # Everything in this folder is run with the privileges of this script, so only SYSTEM and administrators may change it
+    Protect-Path -Path $ExtractionPath
+
+    #Downloading latest version of labdeploy.ps1 (it is only used when it matches the SHA-256 recorded in this script)
+    $NestedLabScriptPath = Join-Path $ExtractionPath $NestedLabScriptURL.Split('/')[-1]
+    Save-VerifiedDownload -Uri $NestedLabScriptURL -Destination $NestedLabScriptPath -ExpectedSha256 $NestedLabScriptSha256
 
     #Downloading Router OVA and Userdata file
-    $UbuntuOvaPath = $ExtractionPath + "\Templates\" + $UbuntuOvaURL.Split('/')[-1]
-    if (Test-Path $UbuntuOvaPath -PathType Leaf) {
-        Write-Log "|--Set-NestedLabPackage - Ubuntu image already downloaded"
-    } else {
-        Start-BitsTransfer -Source $UbuntuOvaURL -Destination "$ExtractionPath\Templates\" -Priority High
-    }
+    $UbuntuOvaFileName = $UbuntuOvaURL.Split('/')[-1]
+    $UbuntuOvaPath = Join-Path $ExtractionPath "Templates" $UbuntuOvaFileName
+    [void] (New-Item -ItemType Directory -Path (Split-Path -Parent $UbuntuOvaPath) -Force)
+    Save-VerifiedDownload -Uri $UbuntuOvaURL -Destination $UbuntuOvaPath -ExpectedSha256 (Get-UbuntuOvaSha256 -FileName $UbuntuOvaFileName)
 
-    $RouterUserDataPath = $ExtractionPath + "\" + $RouterUserDataURL.Split('/')[-1]
-    if (Test-Path $RouterUserDataPath -PathType Leaf) {
-        Write-Log "|--Set-NestedLabPackage - Router userdata file already downloaded"
-    } else {
-        Start-BitsTransfer -Source $RouterUserDataURL -Destination $ExtractionPath -Priority High
-    }
+    $RouterUserDataPath = Join-Path $ExtractionPath $RouterUserDataURL.Split('/')[-1]
+    Save-VerifiedDownload -Uri $RouterUserDataURL -Destination $RouterUserDataPath -ExpectedSha256 $RouterUserDataSha256
     
-    return (Test-Path $ExtractionPath)
+    return (Test-Path -LiteralPath $ExtractionPath)
 }
 
 
@@ -268,6 +379,16 @@ function Get-NestedLabConfigurationsFromManagedIdentity {
     $endpointsString = [system.String]::Join(" ", $endpoints)
     $endpointsJson = ConvertFrom-Json $endpointsString
 
+    # labdeploy.ps1 only connects to vCenter and NSX-T when the certificate they present matches these thumbprints
+    $thumbprints = az vmware private-cloud show -n $avsPrivateCloud  -g $resourceGroup --query "{vcenter:vcenterCertificateThumbprint, nsxt:nsxtCertificateThumbprint}"
+
+    $thumbprintsString = [system.String]::Join(" ", $thumbprints)
+    $thumbprintsJson = ConvertFrom-Json $thumbprintsString
+
+    if ([string]::IsNullOrWhiteSpace($thumbprintsJson.vcenter) -or [string]::IsNullOrWhiteSpace($thumbprintsJson.nsxt)) {
+        Write-Log "|--Get-NestedLabConfigurationsFromManagedIdentity - AVS did not report the vCenter and/or NSX-T certificate thumbprint. labdeploy.ps1 will refuse to connect to an endpoint whose certificate this VM does not trust."
+    }
+
     $nsxtURL = $endpointsJson.nsxtManager
     $vcsaURL = $endpointsJson.vcsa
 
@@ -277,7 +398,7 @@ function Get-NestedLabConfigurationsFromManagedIdentity {
     $nsxtIP = $nsxtURL.Substring(8)
     $nsxtIP = $nsxtIP.Substring(0, $nsxtIP.Length - 1)
 
-    $configs = @{"AVSvCenter" = @{"IP" = $vcsaIP; "Username" = $credsJson.vcenterUsername; "Password" = $credsJson.vcenterPassword }; "AVSNSXT" = @{"IP" = $nsxtIP; "Username" = $credsJson.nsxtUsername; "Password" = $credsJson.nsxtPassword } }
+    $configs = @{"AVSvCenter" = @{"IP" = $vcsaIP; "Username" = $credsJson.vcenterUsername; "Password" = $credsJson.vcenterPassword; "CertificateThumbprint" = $thumbprintsJson.vcenter }; "AVSNSXT" = @{"IP" = $nsxtIP; "Username" = $credsJson.nsxtUsername; "Password" = $credsJson.nsxtPassword; "CertificateThumbprint" = $thumbprintsJson.nsxt } }
     
     Write-Log "|--Get-NestedLabConfigurationsFromManagedIdentity - Grabbed AVS Credentials"
     
@@ -295,11 +416,20 @@ function Get-NestedLabConfigurationsFromManagedIdentity {
 function Set-NestedLabConfigurationsFromYaml {
     # Set a copy of nestedlabs.yml file to the extraction path. If the file does not exist, the function will return false
     #  and script proceed to use the VM managed identity to authenticate to AVS and get AVS credentials.
-    if (Test-Path "$TempPath\nestedlabs.yml" -PathType Leaf) {
+    if (Test-Path -LiteralPath $ConfigurationFile -PathType Leaf) {
         Write-Log "Building labs without using the System Assigned Managed Identity"
-        Copy-Item "$TempPath\nestedlabs.yml" "$ExtractionPath\nestedlabs.yml"
+
+        # The file holds the AVS administrator credentials: create the copy first, restrict it to SYSTEM and administrators
+        # and only then write the credentials into it (a plain Copy-Item would inherit the permissions of the folder).
+        $destination = Join-Path $ExtractionPath "nestedlabs.yml"
+        if (Test-Path -LiteralPath $destination) {
+            Remove-Item -LiteralPath $destination -Force
+        }
+        [System.IO.File]::Open($destination, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose()
+        Protect-Path -Path $destination
+        [System.IO.File]::WriteAllBytes($destination, [System.IO.File]::ReadAllBytes($ConfigurationFile))
     } else {
-        Write-Log "No file $TempPath\nestedlabs.yml found. Building labs using the System Assigned Managed Identity."
+        Write-Log "No file $ConfigurationFile found. Building labs using the System Assigned Managed Identity."
         return $false
     }
     return $true
@@ -371,7 +501,12 @@ function Build-NestedLab {
         $AVSInfo
     )
 
-    Set-Location $ExtractionPath
+    # Run labdeploy.ps1 by its absolute path (no Set-Location, nothing resolved from the current directory or PATH) and only
+    # when it is exactly the file that was verified after it was downloaded.
+    $labDeployScript = Join-Path $ExtractionPath "labdeploy.ps1"
+    if ((Get-FileHash -LiteralPath $labDeployScript -Algorithm SHA256).Hash -ne $NestedLabScriptSha256) {
+        throw "'$labDeployScript' does not match the expected SHA-256 and will not be run."
+    }
 
     #$groupNumber = Get-GroupNumber
 
@@ -380,14 +515,11 @@ function Build-NestedLab {
     Write-Log "|--Build-NestedLab - Started deploying $NumberOfNestedLabs nested labs for GroupID $GroupNumber"
 
     for ($i = $ReStartIndex; $i -le $NumberOfNestedLabs; $i++) {
-        #Start-Process -Wait -FilePath PWSH.exe -WorkingDirectory $ExtractionPath -ArgumentList "-ExecutionPolicy Unrestricted -NonInteractive -NoProfile -WindowStyle Hidden", "-Command .\labdeploy.ps1 -group $groupNumber -lab $i -automated"
         Write-Log "|--Build-NestedLab - Started building Nested Lab #$i "
-        .\labdeploy.ps1 -group $GroupNumber -lab $i -automated -AVSInfo $AVSInfo
+        & $labDeployScript -group $GroupNumber -lab $i -automated -AVSInfo $AVSInfo
         Write-Log "|--Build-NestedLab - Done building Nested Lab #$i "
     }
     
-    Set-Location $TempPath
-
     Write-Log "|--Build-NestedLab - Done deploying $NumberOfNestedLabs nested labs for GroupID $GroupNumber"
 }
 
@@ -416,31 +548,38 @@ if ($isMAG){
     az cloud set --name AzureUsGovernment
 }
 
-Write-Log "Setting basic requirements for labdeploy.ps1 script (i.e.: installing PowerShell modules: VCF.PowerCLI)"
-if (Set-NestedLabRequirement) {
-    Write-Log "Extracting nested labs Zip package"
-    if (Set-NestedLabPackage) {
-        if (Set-NestedLabConfigurationsFromYaml) {
-            Build-NestedLab -GroupNumber $GroupNumber -NumberOfNestedLabs $NumberOfNestedLabs
-        } else {
-            # If there is no YAML configuration file: try to use VM managed identity to authenticate to AVS and get AVS credentials
-            Write-Log "Validation authentication to AVS from Jumpbox VM (i.e.: making sure Jumpbox VM managed identity has contributor permission over AVS Private Cloud resource)"
-            if (Test-AuthenticationToAVS) {
-                Write-Log "Getting AVS credentials information that is required by labdeploy.ps1 script"
-                $AVSInfo = Get-NestedLabConfigurationsFromManagedIdentity
-                if ($AVSInfo.Count -eq 2) {
-                    Write-Log "Checking if AVS provisioning state is 'Succeeded' (i.e. making sure AVS is ready for next steps)"
-                    if (Test-AVSReadiness) {
-                        Write-Log "Enabling outbound Internet access from AVS which is required by labdeploy.ps1 script"
-                        if (Enable-AVSPrivateCloudInternetViaSNAT) {
-                            Write-Log "Executing labdeploy.ps1 script for building $NumberOfNestedLabs nested VMware vSphere labs inside AVS Private Cloud"
-                            Build-NestedLab -GroupNumber $GroupNumber -NumberOfNestedLabs $NumberOfNestedLabs -AVSInfo $AVSInfo
+try {
+    Write-Log "Setting basic requirements for labdeploy.ps1 script (i.e.: installing PowerShell modules: VCF.PowerCLI)"
+    if (Set-NestedLabRequirement) {
+        Write-Log "Extracting nested labs Zip package"
+        if (Set-NestedLabPackage) {
+            if (Set-NestedLabConfigurationsFromYaml) {
+                Build-NestedLab -GroupNumber $GroupNumber -NumberOfNestedLabs $NumberOfNestedLabs
+            } else {
+                # If there is no YAML configuration file: try to use VM managed identity to authenticate to AVS and get AVS credentials
+                Write-Log "Validation authentication to AVS from Jumpbox VM (i.e.: making sure Jumpbox VM managed identity has contributor permission over AVS Private Cloud resource)"
+                if (Test-AuthenticationToAVS) {
+                    Write-Log "Getting AVS credentials information that is required by labdeploy.ps1 script"
+                    $AVSInfo = Get-NestedLabConfigurationsFromManagedIdentity
+                    if ($AVSInfo.Count -eq 2) {
+                        Write-Log "Checking if AVS provisioning state is 'Succeeded' (i.e. making sure AVS is ready for next steps)"
+                        if (Test-AVSReadiness) {
+                            Write-Log "Enabling outbound Internet access from AVS which is required by labdeploy.ps1 script"
+                            if (Enable-AVSPrivateCloudInternetViaSNAT) {
+                                Write-Log "Executing labdeploy.ps1 script for building $NumberOfNestedLabs nested VMware vSphere labs inside AVS Private Cloud"
+                                Build-NestedLab -GroupNumber $GroupNumber -NumberOfNestedLabs $NumberOfNestedLabs -AVSInfo $AVSInfo
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+catch {
+    # A failed integrity check (or any other terminating error) must end up in the log; the scheduled task stays enabled
+    Write-Log "ERROR: $($_.Exception.Message)"
+    throw
 }
 
 Write-Log "Finalizing execution by disabling Windows Scheduled Task"

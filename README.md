@@ -126,6 +126,8 @@ Yes, you can! 💡
    powershell.exe -ExecutionPolicy Unrestricted -Command "New-Item -Path C:\ -Name Temp -ItemType Directory -ErrorAction Ignore; Invoke-WebRequest -Uri https://raw.githubusercontent.com/Azure/avslabs/main/scripts/bootstrap.ps1 -OutFile C:\Temp\bootstrap.ps1; Unblock-File -Path C:\Temp\bootstrap.ps1"
    ```
 
+   `bootstrap.ps1` restricts **C:\Temp** to SYSTEM and the local Administrators group, because that folder holds scripts that run as SYSTEM and the lab credentials. Use an elevated (Run as administrator) session to run it, and to open files from that folder afterwards.
+
 1) At Jumpbox VM, you may need to install [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170#latest-microsoft-visual-c-redistributable-version) if it is not installed already.
 
 
@@ -187,11 +189,21 @@ Then, here are the steps you need to perform:
          IP: "X.Y.Z.2" # Please enter the IP for AVS vCenter, do not include https:// or any slashes
          Username: "cloudadmin@vsphere.local" # AVS vCenter Username, should be consistent
          Password: "passwordvalue" #Enter the password for the cloudadmin@vsphere.local
+         CertificateThumbprint: "" # Keep the quotes. Thumbprint of the AVS vCenter certificate, see below
       AVSNSXT:
          IP: "X.Y.Z.3" # Please enter the IP for AVS NSX Manager, do not include https:// or any slashes
          Username: "cloudadmin" # NSX Username from the Azure portal
          Password: "passwordvalue" # #Enter the password for the cloudadmin
+         CertificateThumbprint: "" # Keep the quotes. Thumbprint of the AVS NSX Manager certificate, see below
       ```
+
+      The deployment only connects to AVS vCenter and NSX Manager when they present the certificate with the **CertificateThumbprint** you provide. Get both thumbprints from the AVS Private Cloud (keep the quotes around the values in the file):
+
+      ```powershell
+      az vmware private-cloud show --resource-group <resource-group> --name <private-cloud> --query "{vcenter:vcenterCertificateThumbprint, nsxt:nsxtCertificateThumbprint}"
+      ```
+
+      If you leave a thumbprint empty, the certificate of that endpoint has to be trusted by the Jumpbox VM, otherwise the deployment stops.
 
    2) Open Command Prompt (cmd.exe).
    3) Change directory to C:\Temp by running:
@@ -229,7 +241,7 @@ Then, here are the steps you need to perform:
 1) Make sure you are using the right credentials to access nested lab vCenter. Should be:
    - Address: https://10.X.Y.2 , where X represent your team (group) number and Y is the instance number. For example, team/group 1, instance 2, will be: https://10.1.2.2
    - Username: **administrator@avs.lab**
-   - Password: **MSFTavs1!**
+   - Password: a random password is generated for every nested lab, and saved to `C:\Temp\avs-embedded-labs-auto\nested-lab-X-Y-credentials.txt` (X is the group number and Y the lab number). Open the file from an elevated session; the password is not written to the logs. If you run `labdeploy.ps1` yourself, you can choose the password with `-LabPassword (Read-Host -AsSecureString "Lab password")`.
 1) Worst case, try redeploying with different X, Y values. Before you proceed with further troubleshooting.
 
 ### How to delete nested labs?
@@ -280,6 +292,15 @@ In case of failure during the labs deployment, you can restart the deployment pr
 # if you need to (re)deploy lab 5 to 6 only:
 c:\temp\bootstrap-nestedlabs.ps1 -GroupId X -Labs 6 -ReStartIndex 5
 ```
+
+## Security
+
+- **Downloads are verified.** `bootstrap.ps1` only runs the `bootstrap-nestedlabs.ps1` whose SHA-256 it has recorded, and `bootstrap-nestedlabs.ps1` only runs the `labdeploy.ps1` (and only uses the `router-userdata.yaml`) whose SHA-256 it has recorded. The Ubuntu OVA is checked against the SHA-256 list that is published next to it. When a check fails, the file is discarded and the deployment stops. The SHA-256 of the lab zip package and of the Chocolatey installer are written to `bootstrap.log`; set `$PackageSha256` or `$ChocolateyInstallerSha256` in `bootstrap.ps1` to only accept a specific one.
+- **Files are protected.** `C:\Temp` and `C:\Temp\avs-embedded-labs-auto` (which holds the nested lab credentials files and the copy of `nestedlabs.yml` used by the deployment) are only accessible to SYSTEM and the local Administrators group. Nested lab passwords are generated randomly, are never hard-coded, and are not written to the logs.
+- **Tools are not looked up in the `PATH`.** PowerShell 7 and 7-Zip are started from their installation folders, and the deployment does not depend on the current directory.
+- **AVS endpoints are validated.** The AVS vCenter and NSX Manager addresses have to be an IP address or a fully qualified host name, and the deployment only connects to them when they present the certificate with the configured thumbprint.
+
+If you change a script of this repository, see [CONTRIBUTE.md](CONTRIBUTE.md) to keep the recorded SHA-256 values up to date.
 
 ## Disclaimer
 

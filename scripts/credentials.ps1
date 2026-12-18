@@ -18,6 +18,12 @@ $endpoints = az vmware private-cloud show -n $avsPrivateCloud  -g $resourceGroup
 $endpointsString = [system.String]::Join(" ", $endpoints)
 $endpointsJson = ConvertFrom-Json $endpointsString
 
+# Certificate thumbprints of vCenter and NSX-T Manager: labdeploy.ps1 only connects to endpoints presenting these certificates
+$thumbprints = az vmware private-cloud show -n $avsPrivateCloud  -g $resourceGroup --query "{vcenter:vcenterCertificateThumbprint, nsxt:nsxtCertificateThumbprint}"
+
+$thumbprintsString = [system.String]::Join(" ", $thumbprints)
+$thumbprintsJson = ConvertFrom-Json $thumbprintsString
+
 $nsxtURL = $endpointsJson.nsxtManager
 $vcsaURL = $endpointsJson.vcsa
 
@@ -27,6 +33,6 @@ $vcsaIP = $vcsaIP.Substring(0, $vcsaIP.Length - 1)
 $nsxtIP = $nsxtURL.Substring(8)
 $nsxtIP = $nsxtIP.Substring(0, $nsxtIP.Length - 1)
 
-$configs = @{"AVSvCenter" = @{"IP" = $vcsaIP; "Username" = $credsJson.vcenterUsername; "Password" = $credsJson.vcenterPassword }; "AVSNSXT" = @{"IP" = $nsxtIP; "Username" = $credsJson.nsxtUsername; "Password" = $credsJson.nsxtPassword } }
+$configs = @{"AVSvCenter" = @{"IP" = $vcsaIP; "Username" = $credsJson.vcenterUsername; "Password" = $credsJson.vcenterPassword; "CertificateThumbprint" = $thumbprintsJson.vcenter }; "AVSNSXT" = @{"IP" = $nsxtIP; "Username" = $credsJson.nsxtUsername; "Password" = $credsJson.nsxtPassword; "CertificateThumbprint" = $thumbprintsJson.nsxt } }
 
 $configs | ConvertTo-Json
