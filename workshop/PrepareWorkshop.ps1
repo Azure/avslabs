@@ -1,5 +1,101 @@
 ###################################################################################################################################################
 
+# Password requirements and password generation for the Group Accounts
+#region Passwords
+
+function Get-SecureRandomNumber {
+    # Random number from 0 up to $Maximum - 1. Get-Random is not a cryptographically secure generator, so it is not used for passwords.
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateRange(1, 256)]
+        [Int]$Maximum
+    )
+
+    # Bytes above the last complete multiple of $Maximum are discarded, so no number is more likely than another
+    $limit = 256 - (256 % $Maximum)
+
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $byte = New-Object byte[] 1
+        do {
+            $rng.GetBytes($byte)
+        } while ($byte[0] -ge $limit)
+        return ($byte[0] % $Maximum)
+    }
+    finally {
+        $rng.Dispose()
+    }
+}
+
+function New-RandomPassword {
+    param (
+        [Parameter()]
+        [ValidateRange(14, 128)]
+        [Int]$Length = 20
+    )
+
+    # Characters that are easy to mix up (0/O, 1/l/I) and characters that cmd.exe treats specially (the Azure CLI is a .cmd file) are left out
+    $lower = "abcdefghijkmnpqrstuvwxyz"
+    $upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+    $digits = "23456789"
+    $symbols = "-_.+@#"
+    $lettersAndDigits = $lower + $upper + $digits
+    $all = $lettersAndDigits + $symbols
+
+    # The Azure CLI reads a value that starts with '-' as an option (--password -abc fails), so the password starts with a letter or a digit
+    $first = $lettersAndDigits[(Get-SecureRandomNumber -Maximum $lettersAndDigits.Length)]
+
+    # One character of every kind, so every password has all four character classes, then the rest from all of them
+    $rest = New-Object System.Collections.Generic.List[char]
+    foreach ($set in @($lower, $upper, $digits, $symbols)) {
+        $rest.Add($set[(Get-SecureRandomNumber -Maximum $set.Length)])
+    }
+    while ($rest.Count -lt ($Length - 1)) {
+        $rest.Add($all[(Get-SecureRandomNumber -Maximum $all.Length)])
+    }
+
+    # Fisher-Yates shuffle, so the guaranteed characters are not always the first ones
+    for ($i = $rest.Count - 1; $i -gt 0; $i--) {
+        $j = Get-SecureRandomNumber -Maximum ($i + 1)
+        $swap = $rest[$i]
+        $rest[$i] = $rest[$j]
+        $rest[$j] = $swap
+    }
+
+    return ("$first" + (-join $rest))
+}
+
+function Assert-StrongPassword {
+    # Azure AD only asks for 8 characters. The Group Accounts are Contributors over the workshop resource groups, so more is required here.
+    param (
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [String]$Password,
+
+        [Parameter()]
+        [String]$Description = "The password"
+    )
+
+    $minimumLength = 14
+    $minimumCharacterClasses = 3
+
+    $characterClasses = 0
+    # -cmatch: -match ignores case, so '[a-z]' would also match upper case letters
+    foreach ($pattern in @('[a-z]', '[A-Z]', '[0-9]', '[^a-zA-Z0-9\s]')) {
+        if ($Password -cmatch $pattern) {
+            $characterClasses++
+        }
+    }
+
+    if (($Password.Length -lt $minimumLength) -or ($characterClasses -lt $minimumCharacterClasses)) {
+        throw "$Description does not meet the password requirements: at least $minimumLength characters, with at least $minimumCharacterClasses of: lower case letters, upper case letters, digits and symbols."
+    }
+}
+
+#endregion
+
+###################################################################################################################################################
+
 # Create or Delete Group Accounts in Azure AD
 #region Create/Delete Group Accounts in Azure AD
 function Initialize-GroupAccounts {
@@ -18,8 +114,7 @@ function Initialize-GroupAccounts {
 
     for ($i = 1; $i -le $numberOfGroups; $i++) {
         $username = $AccountPrefix + $i
-        $password = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 16 | ForEach-Object { [char]$_ })
-        # $password = $([guid]::NewGuid()).ToString().Substring(0,13)
+        $password = New-RandomPassword
         $upn = $username + "@vmwaresales101outlook.onmicrosoft.com"
     
         if ($Operation -eq "Create" ) {
@@ -84,6 +179,8 @@ function Set-GroupAccountsPermissionsAndPasswords {
         [Parameter(Mandatory = $true)]
         [String]$AccountPrefix,
 
+        # The password of Group <n> is <PasswordPrefix><n>-AVS!, which has to be at least 14 characters long with 3 of the 4 character classes
+        # (use a random prefix of 8 or more characters; it is the only part of the password that is not public)
         [Parameter()]
         [String]$PasswordPrefix,
 
@@ -100,6 +197,13 @@ function Set-GroupAccountsPermissionsAndPasswords {
         [Parameter()]
         [switch] $DeleteAccounts = $false
     )
+
+    # Check the passwords before any account is created or changed
+    if (-not $DeleteAccounts -and ($CreateAccounts -or $ResetPasswords)) {
+        foreach ($x in 1..$NumberOfLabs) {
+            Assert-StrongPassword -Password "$PasswordPrefix$x-AVS!" -Description "The password of Group $x (-PasswordPrefix, the group number and '-AVS!')"
+        }
+    }
 
     Write-Host "Script Started"
 
@@ -137,7 +241,7 @@ function Set-GroupAccountsPermissionsAndPasswords {
                     Write-Host
                     Write-Host Group $x
                     $accountId = $AccountPrefix + $x + "@vmwaresales101outlook.onmicrosoft.com"
-                    $accountPassword = $PasswordPrefix + $x + "-AVS!"
+                    $accountPassword = "$PasswordPrefix$x-AVS!"
                     Write-Host $accountId
             
                     if ($CreateAccounts -or $ResetPasswords) {
@@ -176,9 +280,9 @@ function Set-GroupAccountsPermissionsAndPasswords {
 ###################################################################################################################################################
 
 #Run when workshop starts
-#Set-GroupAccountsPermissionsAndPasswords -Prefix "GPSUS-TEST-" -AccountPrefix "GPSUS-Group" -PasswordPrefix "XYZ" -NumberOfLabs 4 -CreateAccounts
+#Set-GroupAccountsPermissionsAndPasswords -Prefix "GPSUS-TEST-" -AccountPrefix "GPSUS-Group" -PasswordPrefix "<random-prefix-of-8-or-more-characters>" -NumberOfLabs 4 -CreateAccounts
 #or
-#Set-GroupAccountsPermissionsAndPasswords -Prefix "GPSUS-TEST-" -AccountPrefix "GPS-Group" -PasswordPrefix "XYZ" -NumberOfLabs 4 -CreateAccounts
+#Set-GroupAccountsPermissionsAndPasswords -Prefix "GPSUS-TEST-" -AccountPrefix "GPS-Group" -PasswordPrefix "<random-prefix-of-8-or-more-characters>" -NumberOfLabs 4 -CreateAccounts
 
 #Run after workshop ends
 #Set-GroupAccountsPermissionsAndPasswords -AccountPrefix "GPSUS-Group" -NumberOfLabs 4 -DeleteAccounts
@@ -213,6 +317,9 @@ function Reset-GroupAccountPermissionsAndPassword {
         [Parameter(Mandatory = $true)]
         [Int]$SecondLab
     )
+
+    # The existing user is deleted below, so check the new password first
+    Assert-StrongPassword -Password $Password -Description "The value of -Password"
 
     Write-Host "Script Started"
 
@@ -255,7 +362,7 @@ function Reset-GroupAccountPermissionsAndPassword {
 
 # Reset-GroupAccountPermissionsAndPassword -Prefix "<Resources-Prefix>" -AccountPrefix "<Group-Account-Number>" -AccountNumber <Group-Number> -Password "<Password-Value>" -FirstLab <lab1> -SecondLab <lab2>
 
-# Reset-GroupAccountPermissionsAndPassword -Prefix "GPSUS-XYZ-" -AccountPrefix "GPSUS-Group" -AccountNumber 3 -Password "TYICsdY@#$%gghhhj24545" -FirstLab 3 -SecondLab 4
+# Reset-GroupAccountPermissionsAndPassword -Prefix "GPSUS-XYZ-" -AccountPrefix "GPSUS-Group" -AccountNumber 3 -Password "<at-least-14-characters-with-3-of-lower-upper-digits-symbols>" -FirstLab 3 -SecondLab 4
 
 #endregion
 

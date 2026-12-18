@@ -24,17 +24,30 @@ param (
     # Description: "AVS configuration hashtable."
     [Parameter()]
     [Alias("Credentials")] 
-    [hashtable] $AVSInfo
+    [hashtable] $AVSInfo,
+
+    # Description: "Password for the nested lab (VCSA SSO/root, nested ESXi root, NFS and router VMs) as a SecureString.
+    #  A random password is generated and saved to a protected credentials file when omitted."
+    [Parameter()]
+    [securestring] $LabPassword
 )
 #Examples:
 # labdeploy.ps1 -group 1 -lab 1
 # labdeploy.ps1 -group 1 -lab 2 -automated
 # labdeploy.ps1 -group 1 -lab 2 -automated -AVSInfo $AVSInfo
+# labdeploy.ps1 -group 1 -lab 2 -LabPassword (Read-Host -AsSecureString "Lab password")
 
 $ErrorActionPreference = "Stop"
 $timeStamp = Get-Date -Format "MM-dd-yyyy_hh:mm:ss"
 $timeStamp = $timeStamp.replace(':', '.')
-$verboseLogFile = "nested-lab-${group}-${lab}-${timeStamp}.log"
+
+# Local Directory Information: always the folder this script lives in (never a PATH or current-directory lookup),
+# so templates, configuration and logs cannot be picked up from or written to an unrelated working directory.
+$mypath = $PSScriptRoot
+if ([string]::IsNullOrEmpty($mypath)) {
+    $mypath = (Get-Location).ProviderPath
+}
+$verboseLogFile = Join-Path $mypath "nested-lab-${group}-${lab}-${timeStamp}.log"
 function Write-Log {
     param(
         [Parameter(Mandatory = $true)]
@@ -46,8 +59,434 @@ function Write-Log {
     Write-Host -NoNewline -ForegroundColor White "[$timestamp]"
     Write-Host -ForegroundColor Green " $message"
     $logMessage = "[$timeStamp] $message"
-    $logMessage | Out-File -Force -LiteralPath .\$verboseLogFile -Append
+    $logMessage | Out-File -Force -LiteralPath $verboseLogFile -Append
 }
+
+#region AvsLab.SecurityHelpers
+# Self-contained on purpose: the script is downloaded and run on its own, so these helpers cannot live in a shared module.
+# They validate the AVS endpoints read from the configuration, pin their TLS certificates and build the REST client.
+
+function ConvertTo-PlainText {
+    param(
+        [Parameter(Mandatory)]
+        [securestring] $SecureString
+    )
+
+    [System.Net.NetworkCredential]::new('', $SecureString).Password
+}
+
+function New-LabCredential {
+    # nestedlabs.yml and the -AVSInfo hashtable deliver passwords as plain text by design. Wrap them in a PSCredential
+    # straight away so the connection code only handles the protected form.
+    param(
+        [Parameter(Mandatory)]
+        [string] $UserName,
+
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string] $Password,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    if ([string]::IsNullOrEmpty($Password)) {
+        throw "$Name is missing."
+    }
+    [pscredential]::new($UserName, (ConvertTo-SecureString -String $Password -AsPlainText -Force))
+}
+
+function Assert-SafeHost {
+    # Accepts only a dotted-quad IPv4 address or a fully qualified DNS name: no scheme, port, path, user info or
+    # whitespace, and no loopback, link-local, multicast or reserved targets. A tampered configuration therefore cannot
+    # point the credentials at an arbitrary URL or at the local machine.
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string] $Value,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        throw "$Name is missing. Enter only a host name or IPv4 address (no https:// or slashes)."
+    }
+
+    $octet = '(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
+    $label = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+
+    if ($Value -match "^$octet(?:\.$octet){3}\z") {
+        $parts = $Value.Split('.')
+        $first = [int]$parts[0]
+        $second = [int]$parts[1]
+        if ($first -eq 0 -or $first -eq 127 -or $first -ge 224 -or ($first -eq 169 -and $second -eq 254)) {
+            throw "$Name '$Value' is not a usable management address."
+        }
+        return
+    }
+
+    $isDnsName = ($Value.Length -le 253) -and
+    ($Value -match "^$label(?:\.$label)+\z") -and
+    ($Value -match '\.(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59})\z')
+    if (-not $isDnsName -or $Value -match '(^|\.)localhost\z') {
+        throw "$Name '$Value' must be an IPv4 address or a fully qualified host name (no https://, port, path or credentials)."
+    }
+}
+
+function Assert-SafeUserName {
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string] $Value,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    if ($Value -notmatch '^[A-Za-z0-9._@\\-]{1,128}\z') {
+        throw "$Name is missing or contains characters that are not allowed in a user name."
+    }
+}
+
+function ConvertTo-CertificateThumbprint {
+    # Accepts a SHA-1 (40 hex) or SHA-256 (64 hex) thumbprint, with or without ':' '-' or spaces.
+    # An empty value means "no pin": the endpoint must then present a certificate this computer already trusts.
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string] $Value,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return ''
+    }
+
+    $normalized = ($Value -replace '[\s:-]', '').ToUpperInvariant()
+    if ($normalized -notmatch '^(?:[0-9A-F]{40}|[0-9A-F]{64})\z') {
+        throw "$Name must be a SHA-1 (40 hex characters) or SHA-256 (64 hex characters) certificate thumbprint."
+    }
+    $normalized
+}
+
+function Get-AvsEndpoint {
+    # Validates one section (AVSvCenter or AVSNSXT) of nestedlabs.yml / -AVSInfo.
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        $Section,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $address = [string]$Section.IP
+    $userName = [string]$Section.Username
+    Assert-SafeHost -Value $address -Name "$Name.IP"
+    Assert-SafeUserName -Value $userName -Name "$Name.Username"
+
+    [pscustomobject]@{
+        Host       = $address
+        UserName   = $userName
+        Credential = New-LabCredential -UserName $userName -Password ([string]$Section.Password) -Name "$Name.Password"
+        Thumbprint = ConvertTo-CertificateThumbprint -Value ([string]$Section.CertificateThumbprint) -Name "$Name.CertificateThumbprint"
+    }
+}
+
+function Assert-NsxtObjectId {
+    # NSX-T object IDs end up inside REST paths, so they must be plain identifiers.
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string] $Value,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    if ($Value -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') {
+        throw "Unexpected NSX-T $Name '$Value'."
+    }
+}
+
+if (-not ('AvsLabCertPin' -as [type])) {
+    # Compiled helper: TLS validation callbacks run on .NET thread-pool threads, which a PowerShell script block cannot
+    # serve reliably. With a pin only the exact certificate is accepted; without one the normal chain validation applies.
+    # There is deliberately no "accept any certificate" path.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Net.Http;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+public static class AvsLabCertPin
+{
+    private static bool IsTrusted(X509Certificate certificate, SslPolicyErrors errors, string pin)
+    {
+        if (certificate == null)
+        {
+            return false;
+        }
+        if (string.IsNullOrEmpty(pin))
+        {
+            return errors == SslPolicyErrors.None;
+        }
+        return string.Equals(Thumbprint(certificate, pin.Length), pin, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string Thumbprint(X509Certificate certificate, int hexLength)
+    {
+        if (hexLength == 64)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                return BitConverter.ToString(sha.ComputeHash(certificate.GetRawCertData())).Replace("-", string.Empty);
+            }
+        }
+        return certificate.GetCertHashString();
+    }
+
+    public static HttpClient CreateClient(string pin, int timeoutSeconds)
+    {
+        HttpClientHandler handler = new HttpClientHandler();
+        handler.AllowAutoRedirect = false;
+        handler.ServerCertificateCustomValidationCallback = delegate (HttpRequestMessage request, X509Certificate2 certificate, X509Chain chain, SslPolicyErrors errors)
+        {
+            return IsTrusted(certificate, errors, pin);
+        };
+        HttpClient client = new HttpClient(handler);
+        client.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
+        return client;
+    }
+
+    public static string Verify(string host, int port, string pin, int timeoutMilliseconds)
+    {
+        string presented = string.Empty;
+        int hexLength = string.IsNullOrEmpty(pin) ? 40 : pin.Length;
+
+        using (TcpClient tcp = new TcpClient())
+        {
+            tcp.ReceiveTimeout = timeoutMilliseconds;
+            tcp.SendTimeout = timeoutMilliseconds;
+
+            bool connected;
+            try
+            {
+                connected = tcp.ConnectAsync(host, port).Wait(timeoutMilliseconds);
+            }
+            catch (AggregateException ex)
+            {
+                throw new InvalidOperationException("Unable to connect to " + host + ":" + port + " - " + ex.GetBaseException().Message);
+            }
+            if (!connected)
+            {
+                throw new TimeoutException("Timed out connecting to " + host + ":" + port + ".");
+            }
+
+            RemoteCertificateValidationCallback callback = delegate (object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors)
+            {
+                if (certificate != null)
+                {
+                    presented = Thumbprint(certificate, hexLength);
+                }
+                return IsTrusted(certificate, errors, pin);
+            };
+
+            using (SslStream ssl = new SslStream(tcp.GetStream(), false, callback))
+            {
+                try
+                {
+                    ssl.AuthenticateAsClient(host);
+                }
+                catch (AuthenticationException)
+                {
+                    if (string.IsNullOrEmpty(pin))
+                    {
+                        throw new InvalidOperationException("The TLS certificate presented by " + host + ":" + port + " (thumbprint " + presented + ") is not trusted by this computer and no CertificateThumbprint is configured.");
+                    }
+                    throw new InvalidOperationException("The TLS certificate presented by " + host + ":" + port + " has thumbprint " + presented + ", which does not match the configured thumbprint " + pin + ".");
+                }
+            }
+        }
+        return presented;
+    }
+}
+'@
+}
+
+function Assert-EndpointCertificate {
+    # Fails unless the endpoint presents the pinned certificate (or, without a pin, a certificate this computer trusts).
+    # PowerCLI cannot pin a certificate itself, so this check runs immediately before every PowerCLI connection.
+    param(
+        [Parameter(Mandatory)]
+        [string] $Server,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Thumbprint,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    try {
+        $presented = [AvsLabCertPin]::Verify($Server, 443, $Thumbprint, 15000)
+    }
+    catch {
+        $reason = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+        throw ("Unable to verify the TLS certificate of $Name ($Server). $reason " +
+            "Set CertificateThumbprint for this endpoint in nestedlabs.yml (or the -AVSInfo hashtable). " +
+            "Get it with: az vmware private-cloud show -g <resource-group> -n <private-cloud> --query ""{vcenter:vcenterCertificateThumbprint, nsxt:nsxtCertificateThumbprint}""")
+    }
+    Write-Log "Verified the TLS certificate of $Name ($Server), thumbprint $presented"
+}
+
+function Invoke-NsxtRequest {
+    # NSX-T Policy API call over a client that only accepts the pinned certificate.
+    # Requires $script:NsxtHost, $script:NsxtCredential and $script:NsxtThumbprint to be set by the calling script.
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('GET', 'PUT', 'PATCH', 'DELETE')]
+        [string] $Method,
+
+        [Parameter(Mandatory)]
+        [string] $Path,
+
+        [string] $Body,
+
+        [switch] $AllowHttpError
+    )
+
+    if ($Path -notmatch '^/policy/api/v1/[A-Za-z0-9/_.-]+\z' -or $Path -match '(^|/)\.\.?(/|\z)') {
+        throw "Refusing to call unexpected NSX-T path '$Path'."
+    }
+
+    $plainPassword = ConvertTo-PlainText $script:NsxtCredential.Password
+    $token = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("$($script:NsxtCredential.UserName):$plainPassword"))
+    $plainPassword = $null
+
+    $client = [AvsLabCertPin]::CreateClient($script:NsxtThumbprint, 120)
+    $request = $null
+    try {
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), "https://$($script:NsxtHost)$Path")
+        $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Basic', $token)
+        if ($PSBoundParameters.ContainsKey('Body')) {
+            $request.Content = [System.Net.Http.StringContent]::new($Body, [System.Text.Encoding]::UTF8, 'application/json')
+        }
+
+        try {
+            $response = $client.SendAsync($request).GetAwaiter().GetResult()
+            $content = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        }
+        catch {
+            throw "NSX-T request $Method $Path could not be completed: $($_.Exception.GetBaseException().Message) (check the NSX-T CertificateThumbprint and connectivity)."
+        }
+
+        $status = [int]$response.StatusCode
+        if (-not $AllowHttpError -and ($status -lt 200 -or $status -ge 300)) {
+            $excerpt = if ($content.Length -gt 300) { $content.Substring(0, 300) } else { $content }
+            throw "NSX-T request $Method $Path failed with HTTP $status. $excerpt"
+        }
+
+        [pscustomobject]@{ StatusCode = $status; Content = $content }
+    }
+    finally {
+        if ($request) { $request.Dispose() }
+        $client.Dispose()
+    }
+}
+#endregion AvsLab.SecurityHelpers
+
+#region Secret handling (labdeploy.ps1 only)
+function Protect-SecretFile {
+    # Restricts a file to the current user (plus SYSTEM and Administrators on Windows).
+    param(
+        [Parameter(Mandatory)]
+        [string] $Path
+    )
+
+    if ($IsWindows) {
+        $security = [System.Security.AccessControl.FileSecurity]::new()
+        $security.SetAccessRuleProtection($true, $false)
+        $owners = @(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+            [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'),
+            [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+        )
+        foreach ($sid in $owners) {
+            $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow'))
+        }
+        Set-Acl -LiteralPath $Path -AclObject $security
+    }
+    else {
+        & chmod 600 -- $Path
+        if ($LASTEXITCODE -ne 0) {
+            throw "Unable to restrict the permissions of $Path."
+        }
+    }
+}
+
+function New-ProtectedFile {
+    # Creates a new empty file (fails if the path already exists, e.g. a pre-planted file or link) and locks it down
+    # before any secret is written to it.
+    param(
+        [Parameter(Mandatory)]
+        [string] $Path
+    )
+
+    [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose()
+    Protect-SecretFile -Path $Path
+}
+
+function New-SecretTempFile {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Prefix,
+
+        [Parameter(Mandatory)]
+        [string] $Extension
+    )
+
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ('{0}-{1}{2}' -f $Prefix, [guid]::NewGuid().ToString('N'), $Extension)
+    New-ProtectedFile -Path $path
+    $path
+}
+
+function New-LabPassword {
+    # 16 characters from a cryptographically secure generator, always containing upper case, lower case, a digit and '!'
+    # (accepted by ESXi, Photon OS, the VCSA SSO policy and Ubuntu). Look-alike characters (0/O, 1/l/I) are left out.
+    $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'.ToCharArray()
+    do {
+        $candidate = -join (1..15 | ForEach-Object { $alphabet[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($alphabet.Length)] })
+    } until ($candidate -cmatch '[A-Z]' -and $candidate -cmatch '[a-z]' -and $candidate -match '[0-9]')
+    "$candidate!"
+}
+
+function Assert-LabPassword {
+    # Same character set and length rules that the VCSA SSO, ESXi, Photon OS and cloud-init consumers can all handle.
+    param(
+        [Parameter(Mandatory)]
+        [string] $Value
+    )
+
+    $isValid = ($Value -cmatch '^[A-Za-z0-9!@#%^*_+=.,?-]{8,20}\z') -and
+    ($Value -cmatch '[A-Z]') -and ($Value -cmatch '[a-z]') -and ($Value -match '[0-9]') -and ($Value -match '[!@#%^*_+=.,?-]')
+    if (-not $isValid) {
+        throw "The lab password must be 8-20 characters long, use only letters, digits and ! @ # % ^ * _ + = . , ? - and contain an upper case letter, a lower case letter, a digit and a special character."
+    }
+}
+#endregion Secret handling
 
 Write-Log "Reading argurments, starting build process ........"
 Write-Log " - Group Number is $group"
@@ -58,7 +497,6 @@ $groupNumber = $group
 $labNumber = $lab
 
 # Local Directory Information
-$mypath = Get-Location
 Write-Log "Local path is $mypath"
 
 # Reading credentials
@@ -66,7 +504,7 @@ if ( $AVSInfo.Count -eq 0) {
     # Reading from nestedlabs.yml, setting variables for easier identification
     Write-Log "Reading from nestedlabs.yml file"
     Import-Module powershell-yaml
-    [string]$fileContent = Get-Content -Raw 'nestedlabs.yml'
+    [string]$fileContent = Get-Content -Raw -LiteralPath (Join-Path $mypath 'nestedlabs.yml')
     $config = ConvertFrom-YAML $fileContent
 }
 else {
@@ -74,17 +512,27 @@ else {
     $config = $AVSInfo
 }
 
+# The AVS endpoints, user names and certificate thumbprints are validated before anything connects to them, and the
+# passwords are held as PSCredential objects from here on. $config is reused later for the VCSA template, so everything
+# needed from the AVS configuration is extracted now.
+$vcEndpoint = Get-AvsEndpoint -Section $config.AVSvCenter -Name 'AVSvCenter'
+$nsxEndpoint = Get-AvsEndpoint -Section $config.AVSNSXT -Name 'AVSNSXT'
+
 # vCenter Server Variables
-$VIServer = $config.AVSvCenter.IP 
-$VIUsername = $config.AVSvCenter.Username
-$VIPassword = $config.AVSvCenter.Password
+$VIServer = $vcEndpoint.Host
+$VIUsername = $vcEndpoint.UserName
+$VICredential = $vcEndpoint.Credential
+$VIThumbprint = $vcEndpoint.Thumbprint
 
 Write-Log "vCenter Host: $VIServer"
 
 # NSX Server Variables
-$nsxtHost = $config.AVSNSXT.IP
-$nsxtUser = $config.AVSNSXT.Username
-$nsxtPass = $config.AVSNSXT.Password
+$nsxtHost = $nsxEndpoint.Host
+$nsxtUser = $nsxEndpoint.UserName
+$NsxtCredential = $nsxEndpoint.Credential
+$script:NsxtHost = $nsxtHost
+$script:NsxtCredential = $NsxtCredential
+$script:NsxtThumbprint = $nsxEndpoint.Thumbprint
 
 Write-Log "NSX Host: $nsxtHost"
 
@@ -93,12 +541,13 @@ $VMNetwork = "Group-${groupNumber}-${labNumber}-NestedLab"
 $VMNetworkCIDR = "10.${groupNumber}.${labNumber}.1/24"
 
 # Full Path to both the Nested ESXi VA and Extracted VCSA ISO
-$NestedESXiApplianceOVA = "${mypath}\Templates\Nested_ESXi7.0u3p_Appliance_Template_v1.ova"
-$VCSAInstallerPath = "${mypath}\Templates\VCSA7-Install"
-$PhotonNFSOVA = "${mypath}\Templates\PhotonOS_NFS_Appliance_0.1.0.ova"
-$PhotonOSOVA = "${mypath}\Templates\app-a-standalone.ova"
-$RouterOVA = "${mypath}\Templates\jammy-server-cloudimg-amd64.ova"
-$RouterUserDataPath = "${mypath}\router-userdata.yaml"
+$templatesPath = Join-Path $mypath 'Templates'
+$NestedESXiApplianceOVA = Join-Path $templatesPath 'Nested_ESXi7.0u3p_Appliance_Template_v1.ova'
+$VCSAInstallerPath = Join-Path $templatesPath 'VCSA7-Install'
+$PhotonNFSOVA = Join-Path $templatesPath 'PhotonOS_NFS_Appliance_0.1.0.ova'
+$PhotonOSOVA = Join-Path $templatesPath 'app-a-standalone.ova'
+$RouterOVA = Join-Path $templatesPath 'jammy-server-cloudimg-amd64.ova'
+$RouterUserDataPath = Join-Path $mypath 'router-userdata.yaml'
 
 # Nested ESXi VMs to deploy
 $NestedESXiHostnameToIPs = @{
@@ -112,8 +561,19 @@ $NestedESXivCPU = "16" #Cores
 $NestedESXivMEM = "48" #GB
 
 # Defaults
-$defaultPassword = "MSFTavs1!"
 $defaultDomain = "avs.lab"
+
+# The lab password is never hard-coded. Use -LabPassword, or let the script generate a random one (saved to a
+# credentials file that only the current account can read).
+$labCredentialFile = $null
+if ($LabPassword) {
+    $defaultPassword = ConvertTo-PlainText $LabPassword
+}
+else {
+    $defaultPassword = New-LabPassword
+    $labCredentialFile = Join-Path $mypath "nested-lab-${groupNumber}-${labNumber}-credentials.txt"
+}
+Assert-LabPassword -Value $defaultPassword
 
 # Nested NFS Information
 $NFSVMDisplayName = "nfs-${groupNumber}-${labNumber}"
@@ -233,6 +693,17 @@ if ($preCheck) {
     if ($deployRouting) {
         if (!(Test-Path $RouterOVA)) {
             Write-Host -ForegroundColor Red "`nUnable to find $RouterOVA ...`n"
+            exit
+        }
+
+        if (!(Test-Path -LiteralPath $RouterUserDataPath)) {
+            Write-Host -ForegroundColor Red "`nUnable to find $RouterUserDataPath ...`n"
+            exit
+        }
+
+        # An outdated router-userdata.yaml would deploy the router with a fixed, publicly known password.
+        if (-not (Select-String -LiteralPath $RouterUserDataPath -SimpleMatch '__ROUTER_PASSWORD__' -Quiet)) {
+            Write-Host -ForegroundColor Red "`n$RouterUserDataPath does not contain the __ROUTER_PASSWORD__ placeholder. Download the current router-userdata.yaml before continuing ...`n"
             exit
         }
     }
@@ -387,6 +858,22 @@ if ($confirmDeployment) {
     #Clear-Host // commenting this cmdlet to make script eligible to be invoked using ForEach-Object -Parallel
 }
 
+# Save the generated lab password where only the current account can read it (it is never written to the log)
+if ($labCredentialFile) {
+    if (Test-Path -LiteralPath $labCredentialFile) {
+        Remove-Item -LiteralPath $labCredentialFile -Force
+    }
+    New-ProtectedFile -Path $labCredentialFile
+    @(
+        "Nested lab credentials - group ${groupNumber}, lab ${labNumber}",
+        "vCenter URL : https://${VCSAIPAddress}/",
+        "vCenter user: administrator@${VCSASSODomainName}",
+        "Password    : ${defaultPassword}",
+        "The same password is set for the VCSA root account, the nested ESXi root account, the NFS VM root account and the router VM (root and ubuntu)."
+    ) | Set-Content -LiteralPath $labCredentialFile
+    Write-Log "A random lab password was generated and saved to $labCredentialFile"
+}
+
 # Import the PowerCLI module
 Write-Log "Importing PowerCLI PowerShell Module"
 Import-Module VCF.PowerCLI
@@ -395,9 +882,12 @@ Write-Log "Imported PowerCLI PowerShell Module Successfully"
 if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
 
     # Connecting to vCenter Server
+    # PowerCLI applies its own certificate policy (see Get-PowerCLIConfiguration); Assert-EndpointCertificate additionally
+    # requires the pinned thumbprint (or a certificate this computer trusts) right before each connection.
     try {
         Write-Log "Connecting to Management vCenter Server $VIServer ..."
-        $viConnection = Connect-VIServer -Server $VIServer -User $VIUsername -Password $VIPassword -WarningAction SilentlyContinue -ErrorAction Stop
+        Assert-EndpointCertificate -Server $VIServer -Thumbprint $VIThumbprint -Name 'AVS vCenter'
+        $viConnection = Connect-VIServer -Server $VIServer -Credential $VICredential -WarningAction SilentlyContinue -ErrorAction Stop
         Write-Log "Connected to vCenter Server"
     }catch {
         Write-Log "Failed to connect to $VIServer. Error: $_"
@@ -405,9 +895,15 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     }
 
     # Connecting to NSX Manager
-    Write-Log "Connecting to NSX Server $nsxtHost ..."
-    $nsxtConnection = Connect-NsxtServer -Server ${nsxtHost} -User ${nsxtUser} -Password ${nsxtPass}
-    Write-Log "Connected to NSX Server"
+    try {
+        Write-Log "Connecting to NSX Server $nsxtHost ..."
+        Assert-EndpointCertificate -Server $nsxtHost -Thumbprint $script:NsxtThumbprint -Name 'AVS NSX-T Manager'
+        $nsxtConnection = Connect-NsxtServer -Server $nsxtHost -Credential $NsxtCredential -ErrorAction Stop
+        Write-Log "Connected to NSX Server"
+    }catch {
+        Write-Log "Failed to connect to $nsxtHost. Error: $_"
+        exit 1
+    }
 
     # Create Resource Pool
     Write-Log "Creating $VMResourcePool if it does not exist ......"
@@ -433,7 +929,7 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     <#
     #References: https://blogs.vmware.com/networkvirtualization/2022/05/navigating-nsx-module-in-powercli-12-6.html/
     #            https://github.com/vmware-samples/nsx-t/tree/master/powercli
-    Connect-NsxServer -Server $nsxtHost -User $nsxtUser -Password $nsxtPass
+    # The NSX module's Connect-NsxServer only accepts a plain text -Password, so it is not used here. Prefer Invoke-NsxtRequest, which pins the NSX-T certificate.
     $tzs = Invoke-ListTransportZonesForEnforcementPoint -EnforcementpointId "default" -SiteId "default"
     $tzPath = ($tzs.Results | Where-Object { $_.DisplayName -match 'TNT\d{2}-OVERLAY-TZ' }).Path | Select-Object -First 1
     #>
@@ -450,7 +946,8 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     $t1result = $t1list.results | Where-Object { $_.display_name -like 'TNT**-T1' }
     #TODO: Test if commenting the following line will cause any problem
     #$t1ID = $t1result.id
-    $t1Name = $t1result.display_name
+    $t1Name = [string]($t1result | Select-Object -First 1).display_name
+    Assert-NsxtObjectId -Value $t1Name -Name 'Tier-1 gateway name'
 
     # Create Segment Profiles
 
@@ -469,13 +966,7 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     else {
         Write-Log "Creating $IPProfileName......"
 
-        $uri = "https://$nsxtHost/policy/api/v1/infra/ip-discovery-profiles/$IPProfileName"
-
-        $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($nsxtUser):$($nsxtPass)"))
-
-        $Header = @{
-            Authorization = "Basic $base64AuthInfo"
-        }
+        $uri = "/policy/api/v1/infra/ip-discovery-profiles/$IPProfileName"
 
         $Body = @"
         {
@@ -506,7 +997,7 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
         }
 "@
 
-        $ipprofile = Invoke-RestMethod -Uri $uri -Headers $Header -Method Patch -Body $Body -ContentType "application/json" -SkipCertificateCheck
+        $ipprofile = Invoke-NsxtRequest -Method PATCH -Path $uri -Body $Body
     }
 
     ### Create MAC Discovery Segment Profile
@@ -519,13 +1010,7 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     else {
         Write-Log "Creating $MACProfileName......"
 
-        $uri = "https://$nsxtHost/policy/api/v1/infra/mac-discovery-profiles/$MACProfileName"
-
-        $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($nsxtUser):$($nsxtPass)"))
-
-        $Header = @{
-            Authorization = "Basic $base64AuthInfo"
-        }
+        $uri = "/policy/api/v1/infra/mac-discovery-profiles/$MACProfileName"
 
         $Body = @"
         {
@@ -540,7 +1025,7 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
         }
 "@
 
-        $macprofile = Invoke-RestMethod -Uri $uri -Headers $Header -Method Patch -Body $Body -ContentType "application/json" -SkipCertificateCheck
+        $macprofile = Invoke-NsxtRequest -Method PATCH -Path $uri -Body $Body
     }
 
     # Create Segment Security Segment Profile
@@ -553,13 +1038,7 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     else {
         Write-Log "Creating $SegSecProfileName......"
 
-        $uri = "https://$nsxtHost/policy/api/v1/infra/segment-security-profiles/$SegSecProfileName"
-
-        $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($nsxtUser):$($nsxtPass)"))
-
-        $Header = @{
-            Authorization = "Basic $base64AuthInfo"
-        }
+        $uri = "/policy/api/v1/infra/segment-security-profiles/$SegSecProfileName"
 
         $Body = @"
         {
@@ -577,7 +1056,7 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
         }
 "@
 
-        $secprofile = Invoke-RestMethod -Uri $uri -Headers $Header -Method Patch -Body $Body -ContentType "application/json" -SkipCertificateCheck
+        $secprofile = Invoke-NsxtRequest -Method PATCH -Path $uri -Body $Body
     }
 
     ## Create Network Segment for Nested Lab
@@ -586,11 +1065,6 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     $segmentName = $VMNetwork
     $gatewayaddress = $VMNetworkCIDR
     Write-Log "Creating $segmentName....."
-
-    $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($nsxtUser):$($nsxtPass)"))
-    $Header = @{
-        Authorization = "Basic $base64AuthInfo"
-    }
 
     $Body = @"
     {
@@ -604,12 +1078,12 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     }
 "@
  
-    $segmentURL = "https://$nsxtHost/policy/api/v1/infra/tier-1s/$t1Name/segments/" + $segmentName
-    $existingSegment = Invoke-WebRequest -Uri $segmentURL -Headers $Header -Method GET -SkipCertificateCheck -SkipHttpErrorCheck
+    $segmentURL = "/policy/api/v1/infra/tier-1s/$t1Name/segments/" + $segmentName
+    $existingSegment = Invoke-NsxtRequest -Method GET -Path $segmentURL -AllowHttpError
     if ($existingSegment.StatusCode -eq 200) {
         Write-Log "A segment $segmentName already exists, will reuse it"
     } else {
-        $segmentCreation = Invoke-RestMethod -Uri $segmentURL -Headers $Header -Method Patch -Body $Body -ContentType "application/json" -SkipCertificateCheck
+        $segmentCreation = Invoke-NsxtRequest -Method PATCH -Path $segmentURL -Body $Body
         Write-Log "Segment $segmentName created....."
         sleep 15
     }
@@ -619,13 +1093,7 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
 
     $bindingName = "Lab${groupNumber}-segment_security_binding_map"
 
-    $uri = "https://$nsxtHost/policy/api/v1/infra/tier-1s/$t1Name/segments/${segmentName}/segment-security-profile-binding-maps/${bindingName}"
-
-    $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($nsxtUser):$($nsxtPass)"))
-
-    $Header = @{
-        Authorization = "Basic $base64AuthInfo"
-    }
+    $uri = "/policy/api/v1/infra/tier-1s/$t1Name/segments/${segmentName}/segment-security-profile-binding-maps/${bindingName}"
 
     $Body = @"
     {
@@ -640,20 +1108,14 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     }
 "@
 
-    $secProfAdd = Invoke-RestMethod -Uri $uri -Headers $Header -Method Put -Body $Body -ContentType "application/json" -SkipCertificateCheck
+    $secProfAdd = Invoke-NsxtRequest -Method PUT -Path $uri -Body $Body
 
     ## Adding Discovery Segment Profiles
     Write-Log "Adding Discovery Segment Profile to $segmentName ....."
 
     $bindingName = "Lab${groupNumber}-segment_discovery_binding_map"
 
-    $uri = "https://$nsxtHost/policy/api/v1/infra/tier-1s/$t1Name/segments/${segmentName}/segment-discovery-profile-binding-maps/${bindingName}"
-
-    $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($nsxtUser):$($nsxtPass)"))
-
-    $Header = @{
-        Authorization = "Basic $base64AuthInfo"
-    }
+    $uri = "/policy/api/v1/infra/tier-1s/$t1Name/segments/${segmentName}/segment-discovery-profile-binding-maps/${bindingName}"
 
     $Body = @"
     {
@@ -665,7 +1127,7 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
     }
 "@
 
-    $discProfAdd = Invoke-RestMethod -Uri $uri -Headers $Header -Method Patch -Body $Body -ContentType "application/json" -SkipCertificateCheck
+    $discProfAdd = Invoke-NsxtRequest -Method PATCH -Path $uri -Body $Body
 
     # Get Logical Switch Information
     Write-Log "Getting Logical Switch Information for $segmentName"
@@ -757,43 +1219,52 @@ if ($deployVCSA) {
         Write-Log "Detected Windows OS, proceeding with Windows specific steps ..."
 
         # Ensure Microsoft Visual C++ Redistributable (required by ovftool) is installed. Path: avs-embedded-labs-auto\Templates\VCSA7-Install\vcsa\ovftool\win32\vcredist
-        $vcredistExe = Join-Path $VCSAInstallerPath '\vcsa\ovftool\win32\vcredist\vc_redist.x86.exe'
+        $vcredistExe = Join-Path $VCSAInstallerPath 'vcsa\ovftool\win32\vcredist\vc_redist.x86.exe'
 
-        if (Test-Path $vcredistExe) {
-            Write-Log "Installing (or validating) Microsoft Visual C++ Redistributable ..."
-            try {
-                $proc = Start-Process -FilePath $vcredistExe -ArgumentList '/install','/quiet','/norestart' -Wait -PassThru -ErrorAction Stop
-                $exitCode = $proc.ExitCode
-                # Common acceptable exit codes:
-                # 0 = Success, 1638 = Another version already installed, 3010 = Success (reboot required)
-                if ($exitCode -in 0,1638,3010) {
-                    switch ($exitCode) {
-                        0 { Write-Log "Visual C++ Redistributable installed successfully." }
-                        1638 { Write-Log "Visual C++ Redistributable already installed (exit code 1638)." }
-                        3010 { Write-Log "Visual C++ Redistributable installed (reboot flagged but continuing - exit code 3010)." }
+        if (Test-Path -LiteralPath $vcredistExe) {
+            # The installer is part of the downloaded VCSA package and runs elevated, so it only runs while it still carries a valid Microsoft signature.
+            $vcredistSignature = Get-AuthenticodeSignature -LiteralPath $vcredistExe
+            $vcredistIsMicrosoftSigned = ($vcredistSignature.Status -eq 'Valid') -and
+            ($null -ne $vcredistSignature.SignerCertificate) -and
+            ($vcredistSignature.SignerCertificate.Subject -match '(^|,\s*)O=Microsoft Corporation(,|\z)')
+
+            if (-not $vcredistIsMicrosoftSigned) {
+                Write-Log "Skipping the Visual C++ Redistributable installation: $vcredistExe is not validly signed by Microsoft Corporation (signature status: $($vcredistSignature.Status)). Continuing without install."
+            }
+            else {
+                Write-Log "Installing (or validating) Microsoft Visual C++ Redistributable ..."
+                try {
+                    $proc = Start-Process -FilePath $vcredistExe -ArgumentList '/install','/quiet','/norestart' -Wait -PassThru -ErrorAction Stop
+                    $exitCode = $proc.ExitCode
+                    # Common acceptable exit codes:
+                    # 0 = Success, 1638 = Another version already installed, 3010 = Success (reboot required)
+                    if ($exitCode -in 0,1638,3010) {
+                        switch ($exitCode) {
+                            0 { Write-Log "Visual C++ Redistributable installed successfully." }
+                            1638 { Write-Log "Visual C++ Redistributable already installed (exit code 1638)." }
+                            3010 { Write-Log "Visual C++ Redistributable installed (reboot flagged but continuing - exit code 3010)." }
+                        }
+                    }
+                    else {
+                        Write-Log "Visual C++ Redistributable installer returned exit code $exitCode (continuing anyway)."
                     }
                 }
-                else {
-                    Write-Log "Visual C++ Redistributable installer returned exit code $exitCode (continuing anyway)."
+                catch {
+                    Write-Log "Visual C++ Redistributable installation failed but will continue. Error: $_"
                 }
-            }
-            catch {
-                Write-Log "Visual C++ Redistributable installation failed but will continue. Error: $_"
             }
         }
         else {
             Write-Log "vc_redist.x86.exe not found at $vcredistExe (continuing without install)."
         }
+    }
 
-        $config = (Get-Content -Raw "$($VCSAInstallerPath)\vcsa-cli-installer\templates\install\embedded_vCSA_on_VC.json") | ConvertFrom-Json
-    }
-    else {
-        $config = (Get-Content -Raw "$($VCSAInstallerPath)/vcsa-cli-installer/templates/install/embedded_vCSA_on_VC.json") | ConvertFrom-Json
-    }
+    $vcsaTemplatePath = Join-Path $VCSAInstallerPath 'vcsa-cli-installer' 'templates' 'install' 'embedded_vCSA_on_VC.json'
+    $config = (Get-Content -Raw -LiteralPath $vcsaTemplatePath) | ConvertFrom-Json
 
     $config.'new_vcsa'.vc.hostname = $VIServer
     $config.'new_vcsa'.vc.username = $VIUsername
-    $config.'new_vcsa'.vc.password = $VIPassword
+    $config.'new_vcsa'.vc.password = ConvertTo-PlainText $VICredential.Password
     $config.'new_vcsa'.vc.deployment_network = $VMNetwork
     $config.'new_vcsa'.vc.datastore = $datastore
     $config.'new_vcsa'.vc.datacenter = $datacenter.name
@@ -822,28 +1293,38 @@ if ($deployVCSA) {
     $config.'new_vcsa'.vc.psobject.Properties.Remove("target")
     $config.'new_vcsa'.vc | Add-Member NoteProperty -Name target -Value "REPLACE-ME"
 
+    # vcsa-deploy is started by its absolute path with an argument list (no command line is assembled and evaluated)
     if ($IsWindows) {
-        Write-Log "Creating VCSA JSON Configuration file for deployment ..."
-        $config | ConvertTo-Json -WarningAction SilentlyContinue | Set-Content -Path "$($ENV:Temp)\jsontemplate.json"
-        $target = "[`"$VMCluster`",`"Resources`",`"$VMResourcePool`"]"
-            (Get-Content -path "$($ENV:Temp)\jsontemplate.json" -Raw) -replace '"REPLACE-ME"', $target | Set-Content -path "$($ENV:Temp)\jsontemplate.json"
-
-        Write-Log "Deploying the VCSA ..."
-        Invoke-Expression "$($VCSAInstallerPath)\vcsa-cli-installer\win32\vcsa-deploy.exe install --no-ssl-certificate-verification --accept-eula --acknowledge-ceip $($ENV:Temp)\jsontemplate.json" | Out-File -Append -LiteralPath $verboseLogFile
+        $vcsaDeploy = Join-Path $VCSAInstallerPath 'vcsa-cli-installer' 'win32' 'vcsa-deploy.exe'
     }
     elseif ($IsMacOS) {
-        Write-Log "Creating VCSA JSON Configuration file for deployment ..."
-        $config | ConvertTo-Json -WarningAction SilentlyContinue | Set-Content -Path "$($ENV:TMPDIR)jsontemplate.json"
-
-        Write-Log "Deploying the VCSA ..."
-        Invoke-Expression "$($VCSAInstallerPath)/vcsa-cli-installer/mac/vcsa-deploy install --no-ssl-certificate-verification --accept-eula --acknowledge-ceip $($ENV:TMPDIR)jsontemplate.json" | Out-File -Append -LiteralPath $verboseLogFile
+        $vcsaDeploy = Join-Path $VCSAInstallerPath 'vcsa-cli-installer' 'mac' 'vcsa-deploy'
     }
     elseif ($IsLinux) {
-        Write-Log "Creating VCSA JSON Configuration file for deployment ..."
-        $config | ConvertTo-Json -WarningAction SilentlyContinue | Set-Content -Path "/tmp/jsontemplate.json"
+        $vcsaDeploy = Join-Path $VCSAInstallerPath 'vcsa-cli-installer' 'lin64' 'vcsa-deploy'
+    }
+    else {
+        throw "vcsa-deploy is not available for this operating system."
+    }
+
+    Write-Log "Creating VCSA JSON Configuration file for deployment ..."
+    # The template holds the AVS vCenter, SSO and root passwords: it lives in a uniquely named file that only the
+    # current account can read, and is deleted as soon as vcsa-deploy finishes.
+    $vcsaJsonPath = New-SecretTempFile -Prefix 'vcsa-deploy' -Extension '.json'
+    try {
+        $target = "[`"$VMCluster`",`"Resources`",`"$VMResourcePool`"]"
+        ($config | ConvertTo-Json -WarningAction SilentlyContinue) -replace '"REPLACE-ME"', $target | Set-Content -LiteralPath $vcsaJsonPath
 
         Write-Log "Deploying the VCSA. This may take about 20 minutes. Please be patient ..."
-        Invoke-Expression "$($VCSAInstallerPath)/vcsa-cli-installer/lin64/vcsa-deploy install --no-ssl-certificate-verification --accept-eula --acknowledge-ceip /tmp/jsontemplate.json" | Out-File -Append -LiteralPath $verboseLogFile
+        # --no-ssl-certificate-verification: the certificate of the appliance being deployed cannot be verified yet.
+        # The AVS vCenter certificate was verified against its pinned thumbprint right before this step.
+        & $vcsaDeploy install --no-ssl-certificate-verification --accept-eula --acknowledge-ceip $vcsaJsonPath | Out-File -Append -LiteralPath $verboseLogFile
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log "vcsa-deploy returned exit code $LASTEXITCODE (continuing anyway, see $verboseLogFile)."
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $vcsaJsonPath -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -852,7 +1333,8 @@ if ($viConnection) {
     Disconnect-VIServer -Server $viConnection -Confirm:$false
 }
 Write-Log "Reconnecting $VIServer"
-$viConnection = Connect-VIServer $VIServer -User $VIUsername -Password $VIPassword -WarningAction SilentlyContinue
+Assert-EndpointCertificate -Server $VIServer -Thumbprint $VIThumbprint -Name 'AVS vCenter'
+$viConnection = Connect-VIServer -Server $VIServer -Credential $VICredential -WarningAction SilentlyContinue
 
 if ($moveVMsIntovApp) {
     Write-Log "Creating vApp $NewVcVAppName ..."
@@ -894,7 +1376,10 @@ if ( $deployNFSVM -or $deployNestedESXiVMs -or $deployVCSA) {
 
 if ($setupNewVC) {
     Write-Log "Connecting to the new VCSA ..."
-    $vc = Connect-VIServer $VCSAIPAddress -User "administrator@$VCSASSODomainName" -Password $VCSASSOPassword -WarningAction SilentlyContinue -Force
+    # The appliance was deployed moments ago on the isolated lab segment with a self-signed certificate that cannot be
+    # pinned in advance, so -Force accepts it (trust on first use).
+    $nestedVcCredential = New-LabCredential -UserName "administrator@$VCSASSODomainName" -Password $VCSASSOPassword -Name 'The nested VCSA SSO password'
+    $vc = Connect-VIServer -Server $VCSAIPAddress -Credential $nestedVcCredential -WarningAction SilentlyContinue -Force
 
     $d = Get-Datacenter -Server $vc $NewVCDatacenterName -ErrorAction Ignore
     if ( -Not $d) {
@@ -918,6 +1403,7 @@ if ($setupNewVC) {
                 $targetVMHost = $VMName
             }
             Write-Log "Adding ESXi host $targetVMHost to Cluster ..."
+            # -Force accepts the self-signed certificate of the nested ESXi host deployed moments ago (trust on first use)
             Add-VMHost -Server $vc -Location (Get-Cluster -Name $NewVCVSANClusterName) -User "root" -Password $VMPassword -Name $targetVMHost -Force | Out-File -Append -LiteralPath $verboseLogFile
         }
     }
@@ -1001,12 +1487,13 @@ if ($setupNewVC) {
         $ovfconfig.NetworkMapping.$ovfNetworkLabel.value = $NewVCMgmtDVPGName
    
         # Cloud Init
-        $routerUserData = Get-Content -Path $RouterUserDataPath | Out-String
+        $routerUserData = Get-Content -LiteralPath $RouterUserDataPath | Out-String
         $routerUserData = $routerUserData.Replace("__PRIMARY_IPADDRESS__", $RouterVMIPAddress)
         $routerUserData = $routerUserData.Replace("__PRIMARY_NETMASK__", $RouterVMPrefix)
         $routerUserData = $routerUserData.Replace("__PRIMARY_GATEWAY__", $VMGateway)
         $routerUserData = $routerUserData.Replace("__SECONDIP_ADDRESS__", "10.${groupNumber}.1${labNumber}.129")
         $routerUserData = $routerUserData.Replace("__SECONDARY_NETMASK__", "27")
+        $routerUserData = $routerUserData.Replace("__ROUTER_PASSWORD__", $RouterVMPassword)
 
         # Prepare string for b64 encoding
         $routerUserDataBytes = [System.Text.Encoding]::UTF8.GetBytes($routerUserData)
@@ -1027,28 +1514,24 @@ if ($setupNewVC) {
         $vm | Start-Vm | Out-Null # wait for tools
 
         # Create static route on NSX segment to reach VM segment
-        # Connecting to NSX Manager
-        Write-Log "Connecting to NSX Server $nsxtHost ..."
-        $nsxtConnection = Connect-NsxServer -Server ${nsxtHost} -User ${nsxtUser} -Password ${nsxtPass}
-        Write-Log "Connected to NSX Server"
+        # Every NSX request below only succeeds against the pinned NSX Manager certificate (see Invoke-NsxtRequest)
         # Get Default T1 Gateway
-        Write-Log "Getting NSX Default T1 Gateway"
-        $t1result = (Invoke-ListTier1 -Server $nsxtConnection).results | Where-Object { $_.DisplayName -like 'TNT**-T1' }
-        $t1Name = $t1result.DisplayName
+        Write-Log "Getting NSX Default T1 Gateway from $nsxtHost ..."
+        $t1Response = Invoke-NsxtRequest -Method GET -Path '/policy/api/v1/infra/tier-1s'
+        $t1result = (ConvertFrom-Json $t1Response.Content).results | Where-Object { $_.display_name -like 'TNT**-T1' }
+        $t1Name = [string]($t1result | Select-Object -First 1).display_name
+        Assert-NsxtObjectId -Value $t1Name -Name 'Tier-1 gateway name'
 
-        $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($nsxtUser):$($nsxtPass)"))
-        $Header = @{
-            Authorization = "Basic $base64AuthInfo"
-        }
-    
         # Remove existing route with same name
-        $existingRoute = (Invoke-ListTier1StaticRoutes -Server $nsxtConnection -Tier1Id $t1Name).Results | Where-Object { 
+        $routesResponse = Invoke-NsxtRequest -Method GET -Path "/policy/api/v1/infra/tier-1s/$t1Name/static-routes"
+        $existingRoute = (ConvertFrom-Json $routesResponse.Content).results | Where-Object {
             $_.network -eq "10.${groupNumber}.1${labNumber}.128/27"
-        }
+        } | Select-Object -First 1
         if ($existingRoute) {
             Write-Log "Removing an exisitng route with same network target"
-            $sRouteURL = "https://$nsxtHost/policy/api/v1/infra/tier-1s/$t1Name/static-routes/" + $existingRoute.Id
-            Invoke-RestMethod -Uri $sRouteURL -Headers $Header -Method DELETE -ContentType "application/json" -SkipCertificateCheck
+            $existingRouteId = [string]$existingRoute.id
+            Assert-NsxtObjectId -Value $existingRouteId -Name 'static route ID'
+            Invoke-NsxtRequest -Method DELETE -Path "/policy/api/v1/infra/tier-1s/$t1Name/static-routes/$existingRouteId" | Out-Null
             Start-Sleep 15
         }
         
@@ -1065,15 +1548,10 @@ if ($setupNewVC) {
             "id":"$NewVcVAppName"
         }
 "@
-        $sRouteURL = "https://$nsxtHost/policy/api/v1/infra/tier-1s/$t1Name/static-routes/$NewVcVAppName"
-        $sRoute = Invoke-RestMethod -Uri $sRouteURL -Headers $Header -Method PUT -Body $Body -ContentType "application/json" -SkipCertificateCheck
+        $sRouteURL = "/policy/api/v1/infra/tier-1s/$t1Name/static-routes/$NewVcVAppName"
+        $sRoute = Invoke-NsxtRequest -Method PUT -Path $sRouteURL -Body $Body
         Start-Sleep 15
         Write-Log "Static route $NewVcVAppName created....."
-
-        Write-Log "Disconnecting from NSX ..."
-        if ($nsxtConnection) {
-            Disconnect-NsxServer -Server $nsxtHost -Force -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
-        }
     }
 
     Write-Log "Disconnecting from new VCSA ..."
@@ -1092,7 +1570,12 @@ Write-Log " - Group Number is $group"
 Write-Log " - Lab Number is $lab"
 Write-Log " - vCenter IP: $VCSAIPAddress"
 Write-Log " - vCenter Admin: administrator@$VCSASSODomainName"
-Write-Log " - vCenter Password: $defaultPassword"
+if ($labCredentialFile) {
+    Write-Log " - vCenter Password: saved to $labCredentialFile (not shown here)"
+}
+else {
+    Write-Log " - vCenter Password: the one supplied with -LabPassword"
+}
 Write-Log " "
 Write-Log "Execution Summary"
 Write-Log "-StartTime: $StartTime"

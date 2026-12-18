@@ -25,8 +25,8 @@ write_files:
 
 chpasswd:
   list: |
-    root:MSFTavs1!
-    ubuntu:MSFTavs1!
+    root:__ROUTER_PASSWORD__
+    ubuntu:__ROUTER_PASSWORD__
   expire: false
 
 runcmd:
